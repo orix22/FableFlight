@@ -149,6 +149,9 @@ impl Game {
         r.set_inst_meshes(&solids);
         r.set_scenery(scenery::packs());
         r.set_people(scenery::people());
+        if let Some(s) = fgscenery::set() {
+            r.set_fg(&s.pack);
+        }
         let mut menu = menu::Menu::new(lat, lon, args.hour);
         menu.fuel = args.fuel.unwrap_or(menu.fuel);
         menu.cold = args.cold;

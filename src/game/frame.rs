@@ -2005,6 +2005,7 @@ impl Game {
         let mut insts = Vec::new();
         let mut scenery = Vec::new();
         let mut people = Vec::new();
+        let mut fg = Vec::new();
         let mut wires = Vec::new();
         let mut fall = Vec::new();
         let mut air_lights = if no_aircraft() { Vec::new() } else { own_lights };
@@ -2056,6 +2057,7 @@ impl Game {
             self.harvest_instances(cam, sun_up, &mut insts, &mut air_lights, &mut g.harvest);
             crate::gputime::cpu("harvest.instances");
             self.n_scenery = scenery.len();
+            fgscenery::instances(cam, &self.world, &mut fg);
             // The apron floodlights are on from dusk to dawn.
             let on = 1.0 - ((sun_up as f32 + 0.08) / 0.18).clamp(0.0, 1.0);
             if on > 0.0 || !self.stadium_floods.is_empty() {
@@ -2277,7 +2279,7 @@ impl Game {
         let rain_drops = if in_menu || (self.cam_rain < 0.002 && self.cam_blow < 0.01) { 0 } else { render::RAIN_DROPS };
         crate::gputime::cpu("shore+fields+misc");
         let nuke_u = if in_menu { nuke::NukeUniform::default() } else { self.nukes.uniform(cam) };
-        self.r.render(Frame { rain_drops, bolts, contrails: &self.contrail_draw, smoke: &self.smoke_draw, nuke: nuke_u, wake: if in_menu { None } else { self.boats.wake.frame() }, g, tiles, tess, details, photo, skins, skin_slots, fields, lights: air_lights, objs, insts, scenery, people, wires, fall, near, casc_vp, casc_skip, shore: sf.step, shore_c, shore_tiles, grass, psim, sim_steps: dt > 0.0, fluid, ocean: self.world.water_in_view().then(|| self.world.ocean.uniform()), egui: Some(ui), shot, grab, cover, glow: glow_px, snow: snow_px, snow_tracks: snow_tr_uploads, xr_base, vr_orbs, vr_overlay, vr_globe, vr_vignette });
+        self.r.render(Frame { rain_drops, bolts, contrails: &self.contrail_draw, smoke: &self.smoke_draw, nuke: nuke_u, wake: if in_menu { None } else { self.boats.wake.frame() }, g, tiles, tess, details, photo, skins, skin_slots, fields, lights: air_lights, objs, insts, scenery, people, fg, wires, fall, near, casc_vp, casc_skip, shore: sf.step, shore_c, shore_tiles, grass, psim, sim_steps: dt > 0.0, fluid, ocean: self.world.water_in_view().then(|| self.world.ocean.uniform()), egui: Some(ui), shot, grab, cover, glow: glow_px, snow: snow_px, snow_tracks: snow_tr_uploads, xr_base, vr_orbs, vr_overlay, vr_globe, vr_vignette });
         self.finish_mcp_shots();
         if self.video.is_some() {
             self.video_after();

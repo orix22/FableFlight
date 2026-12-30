@@ -29,8 +29,10 @@ const MAX_INST: usize = 16384;
 /// scenery instances drawn in a frame, and materials in all the packs together
 const MAX_SCENERY: usize = 8192;
 const MAX_PEOPLE: usize = 1024;
+const MAX_FG: usize = 1024;
 const MAX_WIRES: usize = 32768;
-const SC_MATS: usize = 128;
+/// (64 bytes each: the 64 KiB every GPU lets a uniform buffer have)
+pub(crate) const SC_MATS: usize = 1024;
 const MAX_FALL: usize = 4096;
 /// trees and undergrowth close enough to the camera for their leaf cards
 pub const MAX_NEAR: usize = 20000;
@@ -1280,6 +1282,8 @@ pub struct Frame<'a> {
     pub scenery: Vec<(u32, Inst)>,
     /// (mesh, instance) of the people in the balloon baskets (`set_people`)
     pub people: Vec<(u32, Inst)>,
+    /// (mesh, instance) of the FlightGear scenery (fgscenery.rs)
+    pub fg: Vec<(u32, Inst)>,
     /// spans of power line wire (power.rs)
     pub wires: Vec<crate::power::Wire>,
     /// (tree mesh, instance) for trees that have been knocked loose, camera-relative
@@ -1666,6 +1670,10 @@ pub struct Renderer {
     people_buf: wgpu::Buffer,
     people_lib: Option<MeshLib>,
     bg_people: Option<wgpu::BindGroup>,
+    /// FlightGear scenery (fgscenery.rs), drawn the same way
+    fg_buf: wgpu::Buffer,
+    fg_lib: Option<MeshLib>,
+    bg_fg: Option<wgpu::BindGroup>,
     l_tile: wgpu::BindGroupLayout,
     l_build: wgpu::BindGroupLayout,
     l_comp_cls: wgpu::BindGroupLayout,
@@ -3707,6 +3715,7 @@ impl Renderer {
         let (inst_buf, fall_buf) = (dynbuf("instances", MAX_INST as u64 * 80), dynbuf("loose trees", MAX_FALL as u64 * 36));
         let near_buf = dynbuf("near trees", MAX_NEAR as u64 * 36);
         let scenery_buf = dynbuf("scenery instances", MAX_SCENERY as u64 * 80);
+        let fg_buf = dynbuf("FlightGear scenery instances", MAX_FG as u64 * 80);
         let people_buf = dynbuf("people instances", MAX_PEOPLE as u64 * 80);
         let wires_buf = dynbuf("wire spans", MAX_WIRES as u64 * 48);
         let dyn_lights = dynbuf("aircraft lights", MAX_DYN_LIGHTS as u64 * 40);
@@ -4031,7 +4040,7 @@ impl Renderer {
             vr_globe_eye: None,
             p_rain, p_veil, p_bolt, bolt_buf, p_contrails, bg_contrails, contrail_nodes, contrail_segs, p_smoke, bg_smoke, smoke_buf, p_nuke_march, p_nuke_up, l_nuke_up, bg_nuke, nuke_buf, p_tree, p_tree_near, imp, p_tree_shadow, p_tree_shadow_fixed, p_card, near_buf, p_inst, p_inst_shadow, inst_buf, fall_buf, tree_lib: None, inst_lib: None,
             p_scenery, p_scenery_shadow, l_scenery, scenery_buf, scenery_lib: None, bg_scenery: None,
-            people_buf, people_lib: None, bg_people: None, p_wires, wires_buf,
+            people_buf, people_lib: None, bg_people: None, fg_buf, fg_lib: None, bg_fg: None, p_wires, wires_buf,
             gpu_timer: crate::gputime::GpuTimer::new(&device, &queue),
             frame_clock: crate::gputime::FrameClock::new(&device, &queue),
             globals_ub, bg0, bg0_pre, bg0_shadow, lut_sky, shadow, shadow_res: SHADOW_RES, bg0_src, scale: 1.0, ao: true, cloud_step: 1.0, l_tile, l_build, l_comp_cls, l_comp_main, l_comp_edge, l_comp_globe, l_hiz, ap_l, ap_t, cloud_refl, bg_atmlut, bg_comp_sky, p_hiz_build, p_ap_build, p_sky_build, p_cloud_refl, p_cloud_refl_plain, l_cloud, l_cloud_storm, l_cloud_rain, l_cloud_apply, l_cloud_temporal, l_post, l_pdraw, l_glass,
@@ -4750,6 +4759,13 @@ impl Renderer {
         }
     }
 
+    /// The FlightGear scenery's models (fgscenery.rs), a pack of their own too.
+    pub fn set_fg(&mut self, pack: &crate::scenery::Pack) {
+        if let Some((lib, bg)) = self.scenery_set(&[pack]) {
+            (self.fg_lib, self.bg_fg) = (Some(lib), Some(bg));
+        }
+    }
+
     fn scenery_set(&self, packs: &[&crate::scenery::Pack]) -> Option<(MeshLib, wgpu::BindGroup)> {
         let mut meshes = Vec::new();
         let mut mats: Vec<crate::scenery::SceneryMat> = Vec::new();
@@ -4760,7 +4776,10 @@ impl Renderer {
             for (b, n) in &p.layers {
                 let fit = |px: &Vec<u8>| if p.tex_size == size { px.clone() } else { image::imageops::resize(&image::RgbaImage::from_raw(p.tex_size, p.tex_size, px.clone()).unwrap(), size, size, image::imageops::FilterType::Triangle).into_raw() };
                 base.push(fit(b));
-                nrm.push(fit(n));
+                // (none: a pack of flat pictures, which all share the one flat layer below)
+                if !n.is_empty() {
+                    nrm.push(fit(n));
+                }
             }
             mats.extend(p.mats.iter().map(|m| {
                 let mut m = *m;
@@ -4780,6 +4799,9 @@ impl Renderer {
         assert!(mats.len() <= SC_MATS, "scenery: {} materials, the shader holds {SC_MATS}", mats.len());
         if base.is_empty() {
             base.push(vec![255; (size * size * 4) as usize]);
+        }
+        if nrm.is_empty() {
+            // (the sampler holds a layer past the last to the last)
             nrm.push([128u8, 128, 200, 0].repeat((size * size) as usize));
         }
         mats.resize(SC_MATS, crate::scenery::SceneryMat::zeroed());
@@ -5605,6 +5627,17 @@ impl Renderer {
             q.write_buffer(&self.people_buf, 0, bytemuck::cast_slice(&data));
             people_ranges = ranges;
         }
+        let mut fg_ranges = Vec::new();
+        if let Some(lib) = &self.fg_lib {
+            let n = f.fg.len().min(MAX_FG);
+            let (order, ranges) = group(lib.ranges.len(), &mut f.fg.iter().take(n).map(|i| i.0));
+            let mut data = vec![Inst::zeroed(); n];
+            for (k, (_, inst)) in f.fg.iter().take(n).enumerate() {
+                data[order[k] as usize] = *inst;
+            }
+            q.write_buffer(&self.fg_buf, 0, bytemuck::cast_slice(&data));
+            fg_ranges = ranges;
+        }
         let n_wires = f.wires.len().min(MAX_WIRES) as u32;
         if n_wires > 0 {
             q.write_buffer(&self.wires_buf, 0, bytemuck::cast_slice(&f.wires[..n_wires as usize]));
@@ -6020,6 +6053,19 @@ impl Renderer {
                 rp.set_vertex_buffer(1, self.people_buf.slice(..));
                 rp.set_index_buffer(lib.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                 for (k, r) in people_ranges.iter().enumerate() {
+                    if r.1 > r.0 {
+                        let (first, count, base) = lib.ranges[k];
+                        rp.draw_indexed(first..first + count, base, r.0..r.1);
+                    }
+                }
+            }
+            if let (Some(lib), Some(bg)) = (self.fg_lib.as_ref().filter(|_| part & 2 != 0 && !fg_ranges.is_empty()), self.bg_fg.as_ref()) {
+                rp.set_pipeline(if shadow { &self.p_scenery_shadow } else { &self.p_scenery });
+                rp.set_bind_group(1, bg, &[]);
+                rp.set_vertex_buffer(0, lib.vbuf.slice(..));
+                rp.set_vertex_buffer(1, self.fg_buf.slice(..));
+                rp.set_index_buffer(lib.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                for (k, r) in fg_ranges.iter().enumerate() {
                     if r.1 > r.0 {
                         let (first, count, base) = lib.ranges[k];
                         rp.draw_indexed(first..first + count, base, r.0..r.1);

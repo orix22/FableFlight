@@ -2240,8 +2240,14 @@ pub fn build(src: &Sources, id: TileId) -> Result<BuildingData> {
             let (la, lo) = id.lat_lon(c[0] as f64 / n / ext as f64, c[1] as f64 / n / ext as f64);
             crate::scenery::masked(la.to_degrees(), lo.to_degrees())
         };
+        // (and where a FlightGear model stands over one, fgscenery.rs)
+        let in_fg = crate::fgscenery::set().is_some() && {
+            let at = |p: &[f32; 2]| id.lat_lon((p[0] / ext) as f64, (p[1] / ext) as f64);
+            crate::fgscenery::masked(&b.rings[0].iter().map(at).map(|(la, lo)| (la.to_degrees(), lo.to_degrees())).collect::<Vec<_>>())
+        };
         if !on_street
             && !in_pack
+            && !in_fg
             && let Some(f) = building(&cx, &mut m, &vt.buildings, &rels, bi, &hoods, &landuse)
         {
             footprints.push(f);

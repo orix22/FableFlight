@@ -6,7 +6,7 @@
 // (render::Inst); ext.w = 1: the scenery gives way to the 3D tiles.
 struct SMat { base: vec4f, p: vec4f, emit: vec4f, q: vec4f };
 // p: roughness, metallic, tile (m), layer (-1 none). q: transmission, flags (1 glass, 2 cut-out, 4 lit).
-@group(1) @binding(0) var<uniform> SM: array<SMat, 128>;
+@group(1) @binding(0) var<uniform> SM: array<SMat, 1024>;
 @group(1) @binding(1) var t_sc_base: texture_2d_array<f32>;
 @group(1) @binding(2) var t_sc_nrm: texture_2d_array<f32>;
 @group(2) @binding(0) var<uniform> CS: Cascade;

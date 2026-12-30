@@ -55,6 +55,7 @@ mod framegen;
 mod fsr3;
 mod fsr4;
 mod fgmodel;
+mod fgscenery;
 mod flightplan;
 mod flightsave;
 mod navdata;
