@@ -1359,6 +1359,15 @@ impl Game {
         let frustum = world::Frustum::new(DMat4::from_cols_array(&vp.to_cols_array().map(|v| v as f64)));
         crate::gputime::cpu("weather.lightning+rain");
         self.world.set_all_round(face_view.is_some());
+        // FlightGear's landmarks, if the player wants them.
+        let fg_on = (self.gfx.fg_scenery || fgscenery::asked()) && !in_menu;
+        if fg_on && self.fg_stream.is_none() {
+            self.fg_stream = Some(fgscenery::Stream::new(&self.r, fetch::Fetcher::new(self.src.fetch.root.clone(), self.src.fetch.offline)));
+        }
+        if let Some(s) = &mut self.fg_stream {
+            let changed = s.step(&mut self.r, fg_on.then_some(cam));
+            self.world.remake_buildings(&changed);
+        }
         self.world.update(&self.r, cam, &frustum);
         crate::gputime::cpu("world.stream_terrain+buildings");
         let focus_abs = if in_menu { cam } else if self.crashed { self.crash.as_ref().unwrap().site } else { self.plane.pos };

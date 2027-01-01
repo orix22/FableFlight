@@ -1,9 +1,11 @@
-//! FlightGear scenery objects, a trial: the one-off models (landmarks,
-//! terminals, towers) of a TerraSync `Objects` tile, read from a folder given
-//! with `--fg-scenery DIR` and stood in the world. Nothing is read, drawn or
-//! left out without that option.
+//! FlightGear's scenery objects: the one-off models (landmarks, terminals,
+//! towers) of its TerraSync `Objects` tiles, stood in the world. Off by
+//! default (Settings, Graphics). On, a thread of its own downloads the tiles
+//! round the aircraft (fgsync.rs), reads them and puts them on the GPU; `step`
+//! takes the finished set, and world.rs makes the building tiles under it
+//! again. `--fg-scenery DIR` reads one folder instead, for tests.
 //!
-//! The folder holds a tile as FlightGear serves it, for example
+//! A folder holds a tile as FlightGear serves it, for example
 //! <https://flightgear.sourceforge.net/scenery/Objects/e000n40/e002n41/>:
 //! `.stg` files saying what stands where, the AC3D models and their textures.
 //! FlightGear's scenery is under the GNU GPL v2 or later, the game under MIT:
@@ -18,15 +20,24 @@
 //! lights, night textures, and collisions: one flies through these models.
 
 use crate::fgmodel::{offsets, parse_ac, read_texture, srgb_to_linear, AC_TO_FG};
-use crate::render::Inst;
+use crate::render::{Inst, Renderer, SceneryGpu};
 use crate::scenery::{Pack, PackMesh, SceneryMat, SceneryVertex};
+use crate::fgsync::{self, Tile};
 use glam::{DVec3, Mat4, Vec3};
+use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// `--fg-scenery`: the folder to read.
 pub static DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// `--fg-scenery` was given.
+pub static ASKED: AtomicBool = AtomicBool::new(false);
+pub fn asked() -> bool {
+    ASKED.load(Ordering::Relaxed)
+}
 
 /// Side of a texture layer (px), and how many fit in the array every GPU offers.
 const TEX: u32 = 512;
@@ -74,6 +85,8 @@ fn within(dir: &Path, name: &str) -> Option<PathBuf> {
 }
 
 struct Placed {
+    /// the model's folder and file, to tell one set's objects from another's
+    file: PathBuf,
     mesh: u32,
     lat: f64,
     lon: f64,
@@ -264,22 +277,30 @@ fn cover(m: &PackMesh) -> HashSet<(i32, i32)> {
     out
 }
 
-fn load(dir: &Path) -> Result<Set, String> {
+/// Read the folders' models, the ones nearest `near` (lat, lon in degrees)
+/// first: they get the texture layers if there are too few for all.
+fn load(dirs: &[PathBuf], near: (f64, f64)) -> Result<Set, String> {
     let t0 = std::time::Instant::now();
-    let mut stgs: Vec<PathBuf> = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("stg"))).collect();
-    stgs.sort();
-    let mut lines: Vec<Line> = Vec::new();
-    for l in stgs.iter().filter_map(|p| std::fs::read(p).ok()).flat_map(|b| parse_stg(&String::from_utf8_lossy(&b))) {
-        // (the same model listed twice on the same spot would flicker)
-        if !lines.iter().any(|k| k.file == l.file && (k.lat - l.lat).abs() < 1e-5 && (k.lon - l.lon).abs() < 1e-5) {
-            lines.push(l);
+    let mut lines: Vec<(&Path, Line)> = Vec::new();
+    for dir in dirs {
+        // (a tile of open sea has no folder)
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        let mut stgs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("stg"))).collect();
+        stgs.sort();
+        for l in stgs.iter().filter_map(|p| std::fs::read(p).ok()).flat_map(|b| parse_stg(&String::from_utf8_lossy(&b))) {
+            // (the same model listed twice on the same spot would flicker)
+            if !lines.iter().any(|(_, k)| k.file == l.file && (k.lat - l.lat).abs() < 1e-5 && (k.lon - l.lon).abs() < 1e-5) {
+                lines.push((dir, l));
+            }
         }
     }
+    let off = |l: &Line| (l.lat - near.0).hypot((l.lon - near.1) * near.0.to_radians().cos());
+    lines.sort_by(|a, b| off(&a.1).total_cmp(&off(&b.1)));
     let mut b = Builder::default();
-    let mut ids: HashMap<String, Option<u32>> = HashMap::new();
+    let mut ids: HashMap<PathBuf, Option<u32>> = HashMap::new();
     let (mut meshes, mut placed) = (Vec::new(), Vec::new());
-    for l in &lines {
-        let id = *ids.entry(l.file.clone()).or_insert_with(|| match b.model(dir, &l.file) {
+    for (dir, l) in &lines {
+        let id = *ids.entry(dir.join(&l.file)).or_insert_with(|| match b.model(dir, &l.file) {
             Ok(m) => {
                 meshes.push(m);
                 Some(meshes.len() as u32 - 1)
@@ -290,14 +311,14 @@ fn load(dir: &Path) -> Result<Set, String> {
             }
         });
         if let Some(mesh) = id {
-            placed.push(Placed { mesh, lat: l.lat, lon: l.lon, elev: l.elev, ax: (180.0 - l.heading).to_radians(), ay: (90.0 - l.heading).to_radians() });
+            placed.push(Placed { file: dir.join(&l.file), mesh, lat: l.lat, lon: l.lon, elev: l.elev, ax: (180.0 - l.heading).to_radians(), ay: (90.0 - l.heading).to_radians() });
         }
     }
     for w in &b.warn {
         log::warn!("FlightGear scenery: {w}");
     }
     if meshes.is_empty() {
-        return Err(format!("{}: no models found", dir.display()));
+        return Err("no models found".into());
     }
     let tris: usize = meshes.iter().map(|m| m.idx.len() / 3).sum();
     log::info!("FlightGear scenery: {} objects of {} models, {tris} triangles, {} textures, {} materials, read in {:.0} ms", placed.len(), meshes.len(), b.layers.len(), b.mats.len(), t0.elapsed().as_secs_f64() * 1000.0);
@@ -306,11 +327,189 @@ fn load(dir: &Path) -> Result<Set, String> {
     Ok(Set { pack, placed, cover })
 }
 
-/// The folder's models (read once), if `--fg-scenery` names one.
-pub fn set() -> Option<&'static Set> {
-    static S: OnceLock<Option<Set>> = OnceLock::new();
-    let dir = DIR.get()?;
-    S.get_or_init(|| load(dir).map_err(|e| log::error!("FlightGear scenery: {e}")).ok()).as_ref()
+/// The models standing in the world now (the renderer holds the same set).
+static SET: RwLock<Option<Arc<Set>>> = RwLock::new(None);
+
+pub fn set() -> Option<Arc<Set>> {
+    SET.read().clone()
+}
+
+/// Tiles this near the aircraft are read in (m); those read stay until they
+/// are `LEAVE` away, so that turning about on a border does not swap them.
+const COME: f64 = 30_000.0;
+const LEAVE: f64 = 50_000.0;
+/// How long until files that did not come are asked for again (s).
+const AGAIN: u64 = 60;
+
+/// The tiles within `r` metres of a place, its own first.
+fn tiles_near(lat: f64, lon: f64, r: f64) -> Vec<Tile> {
+    let dlat = (r / crate::geo::R).to_degrees();
+    let dlon = (dlat / lat.to_radians().cos().max(0.05)).min(2.0);
+    let mut out = vec![Tile::at(lat, lon)];
+    for i in -2..=2 {
+        for j in -2..=2 {
+            let t = Tile::at((lat + dlat * i as f64 / 2.0).clamp(-89.9, 89.9), lon + dlon * j as f64 / 2.0);
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct Want {
+    /// counts the changes, so that work begun for an older wish is dropped
+    n: u64,
+    tiles: Vec<Tile>,
+    near: (f64, f64),
+}
+
+type Made = Option<(Set, SceneryGpu)>;
+
+/// Asks a thread for the models round the aircraft and hands over what it made.
+pub struct Stream {
+    want: Arc<(Mutex<Want>, Condvar)>,
+    rx: crossbeam_channel::Receiver<(u64, Made)>,
+    asked: Vec<Tile>,
+    n: u64,
+}
+
+impl Stream {
+    pub fn new(r: &Renderer, net: crate::fetch::Fetcher) -> Stream {
+        let want: Arc<(Mutex<Want>, Condvar)> = Default::default();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (w, maker) = (want.clone(), r.scenery_maker());
+        let spawned = std::thread::Builder::new().name("fg scenery".into()).spawn(move || work(&w, &net, &tx, |s| maker.make(&[&s.pack])));
+        if let Err(e) = spawned {
+            log::error!("FlightGear scenery: {e}");
+        }
+        Stream { want, rx, asked: Vec::new(), n: 0 }
+    }
+
+    /// Once a frame: ask for the tiles round `pos` (`None`: switched off), and
+    /// take a finished set. Returns the places (position, radius in m) where a
+    /// model came or went: the buildings there are to be made again.
+    pub fn step(&mut self, r: &mut Renderer, pos: Option<DVec3>) -> Vec<(DVec3, f64)> {
+        let (mut tiles, mut near) = (Vec::new(), (0.0, 0.0));
+        if let Some(p) = pos {
+            let (lat, lon, _) = crate::geo::pos_to_lla(p);
+            near = (lat.to_degrees(), lon.to_degrees());
+            tiles = tiles_near(near.0, near.1, COME);
+            let keep = tiles_near(near.0, near.1, LEAVE);
+            tiles.extend(self.asked.iter().filter(|t| keep.contains(t)).filter(|t| !tiles.contains(t)).copied().collect::<Vec<_>>());
+        }
+        let same = tiles.len() == self.asked.len() && tiles.iter().all(|t| self.asked.contains(t));
+        if !same {
+            self.n += 1;
+            self.asked = tiles.clone();
+            *self.want.0.lock() = Want { n: self.n, tiles, near };
+            self.want.1.notify_all();
+        }
+        let mut changed = Vec::new();
+        while let Ok((n, made)) = self.rx.try_recv() {
+            // (made for a wish since changed: the next is on its way)
+            if n != self.n {
+                continue;
+            }
+            let old = set();
+            let (new, gpu) = match made {
+                Some((s, g)) => (Some(Arc::new(s)), Some(g)),
+                None => (None, None),
+            };
+            changed.extend(differences(old.as_deref(), new.as_deref()));
+            r.set_fg(gpu);
+            *SET.write() = new;
+        }
+        changed
+    }
+}
+
+/// Where the objects of only one of two sets stand, and their radii (m).
+fn differences(a: Option<&Set>, b: Option<&Set>) -> Vec<(DVec3, f64)> {
+    let spots = |s: Option<&Set>| -> HashMap<(PathBuf, u64, u64), (DVec3, f64)> {
+        s.iter().flat_map(|s| s.placed.iter().map(|p| {
+            let at = crate::geo::lla_to_pos(p.lat.to_radians(), p.lon.to_radians(), p.elev);
+            ((p.file.clone(), p.lat.to_bits(), p.lon.to_bits()), (at, s.pack.meshes[p.mesh as usize].radius as f64))
+        })).collect()
+    };
+    let (a, b) = (spots(a), spots(b));
+    a.iter().filter(|(k, _)| !b.contains_key(*k)).chain(b.iter().filter(|(k, _)| !a.contains_key(*k))).map(|(_, v)| *v).collect()
+}
+
+/// The thread: waits for a wish, brings its tiles up to date, reads them all.
+fn work(want: &(Mutex<Want>, Condvar), net: &crate::fetch::Fetcher, tx: &crossbeam_channel::Sender<(u64, Made)>, gpu: impl Fn(&Set) -> Option<SceneryGpu>) {
+    let mut done = 0;
+    let mut synced: HashSet<Tile> = HashSet::new();
+    let mut servers: Vec<String> = Vec::new();
+    // the tiles whose files did not all come
+    let mut retry = false;
+    loop {
+        let (n, tiles, near) = {
+            let mut w = want.0.lock();
+            while w.n == done {
+                if !retry {
+                    want.1.wait(&mut w);
+                } else if want.1.wait_for(&mut w, std::time::Duration::from_secs(AGAIN)).timed_out() {
+                    break;
+                }
+            }
+            (w.n, w.tiles.clone(), w.near)
+        };
+        let again = n == done;
+        done = n;
+        retry = false;
+        let current = || want.0.lock().n == n;
+        let make = |dirs: &[PathBuf]| -> Made {
+            let mut s = load(dirs, near).map_err(|e| log::info!("FlightGear scenery: {e}")).ok()?;
+            let g = gpu(&s)?;
+            // (on the GPU now: hundreds of MB not to hold twice)
+            s.pack.layers = Vec::new();
+            Some((s, g))
+        };
+        if tiles.is_empty() {
+            if tx.send((n, None)).is_err() {
+                return;
+            }
+            continue;
+        }
+        if let Some(dir) = DIR.get() {
+            if tx.send((n, make(std::slice::from_ref(dir)))).is_err() {
+                return;
+            }
+            continue;
+        }
+        let mut news = !again;
+        for t in &tiles {
+            if synced.contains(t) || !current() {
+                continue;
+            }
+            // (asked for until the domain answers: the reserve alone is one)
+            if servers.len() < 2 && !net.offline {
+                servers = fgsync::servers();
+            }
+            match fgsync::sync(net, &servers, *t, &current) {
+                Ok(true) => {
+                    synced.insert(*t);
+                    news = true;
+                }
+                Ok(false) => retry = true,
+                Err(e) => {
+                    // (what an earlier flight downloaded is used as it is)
+                    log::warn!("FlightGear scenery {}: {e}", t.path());
+                    retry = true;
+                }
+            }
+        }
+        retry &= !net.offline;
+        if !news || !current() {
+            continue;
+        }
+        let dirs: Vec<PathBuf> = tiles.iter().map(|t| fgsync::folder(&net.root, *t)).collect();
+        if tx.send((n, make(&dirs))).is_err() {
+            return;
+        }
+    }
 }
 
 impl Set {
@@ -341,11 +540,11 @@ impl Set {
         }
         hit as f32 / all.max(1) as f32
     }
-}
 
-/// Whether OSM's building with this outline (lat, lon in degrees) gives way to a model.
-pub fn masked(ring: &[(f64, f64)]) -> bool {
-    set().is_some_and(|s| s.covered(ring) > MASK_SHARE)
+    /// Whether OSM's building with this outline (lat, lon in degrees) gives way to a model.
+    pub fn masked(&self, ring: &[(f64, f64)]) -> bool {
+        self.covered(ring) > MASK_SHARE
+    }
 }
 
 /// The models in view, for `Frame::fg`.
@@ -394,7 +593,7 @@ mod tests {
         let m = PackMesh { name: "slab".into(), radius: 30.0, verts: vec![v(-20.0, -5.0), v(20.0, -5.0), v(20.0, 5.0), v(-20.0, 5.0)], idx: vec![0, 1, 2, 0, 2, 3] };
         let cover = vec![cover(&m)];
         let pack = Pack { icao: "fg", lat: 0.0, lon: 0.0, elev: 0.0, flags: 0, tex_size: TEX, layers: vec![], mats: vec![], meshes: vec![m], insts: vec![], floods: vec![], masks: vec![], ground: vec![], mesh_base: 0 };
-        Set { pack, placed: vec![Placed { mesh: 0, lat: 41.4, lon: 2.17, elev: 0.0, ax: (180.0 - heading).to_radians(), ay: (90.0 - heading).to_radians() }], cover }
+        Set { pack, placed: vec![Placed { file: PathBuf::new(), mesh: 0, lat: 41.4, lon: 2.17, elev: 0.0, ax: (180.0 - heading).to_radians(), ay: (90.0 - heading).to_radians() }], cover }
     }
 
     #[test]

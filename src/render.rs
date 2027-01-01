@@ -882,6 +882,14 @@ pub struct DetailDraw<'a> {
     pub trees: Vec<TreeDraw>,
     pub close: Vec<NearDraw>,
 }
+/// Scenery models on the GPU: the meshes, their materials and pictures.
+pub struct SceneryGpu(MeshLib, wgpu::BindGroup);
+/// Puts scenery on the GPU, from any thread (`Renderer::scenery_maker`).
+pub struct SceneryMaker {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    layout: wgpu::BindGroupLayout,
+}
 struct MeshLib {
     vbuf: wgpu::Buffer,
     ibuf: wgpu::Buffer,
@@ -2461,6 +2469,56 @@ fn wave_texture() -> Vec<u8> {
         out[i * 4 + 3] = ((f2[i][0] / ns * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
     }
     out
+}
+
+impl SceneryMaker {
+    /// `None`: there is nothing in the packs.
+    pub fn make(&self, packs: &[&crate::scenery::Pack]) -> Option<SceneryGpu> {
+        let mut meshes = Vec::new();
+        let mut mats: Vec<crate::scenery::SceneryMat> = Vec::new();
+        let size = packs.iter().map(|p| p.tex_size).max().unwrap_or(1).max(1);
+        let (mut base, mut nrm): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
+        for p in packs {
+            let (mat0, layer0) = (mats.len() as u32, base.len() as f32);
+            for (b, n) in &p.layers {
+                let fit = |px: &Vec<u8>| if p.tex_size == size { px.clone() } else { image::imageops::resize(&image::RgbaImage::from_raw(p.tex_size, p.tex_size, px.clone()).unwrap(), size, size, image::imageops::FilterType::Triangle).into_raw() };
+                base.push(fit(b));
+                // (none: a pack of flat pictures, which all share the one flat layer below)
+                if !n.is_empty() {
+                    nrm.push(fit(n));
+                }
+            }
+            mats.extend(p.mats.iter().map(|m| {
+                let mut m = *m;
+                if m.p[3] >= 0.0 {
+                    m.p[3] += layer0;
+                }
+                m
+            }));
+            for m in &p.meshes {
+                let verts = m.verts.iter().map(|v| crate::scenery::SceneryVertex { mat: v.mat + mat0, ..*v }).collect::<Vec<_>>();
+                meshes.push((verts, m.idx.clone()));
+            }
+        }
+        if meshes.is_empty() {
+            return None;
+        }
+        assert!(mats.len() <= SC_MATS, "scenery: {} materials, the shader holds {SC_MATS}", mats.len());
+        if base.is_empty() {
+            base.push(vec![255; (size * size * 4) as usize]);
+        }
+        if nrm.is_empty() {
+            // (the sampler holds a layer past the last to the last)
+            nrm.push([128u8, 128, 200, 0].repeat((size * size) as usize));
+        }
+        mats.resize(SC_MATS, crate::scenery::SceneryMat::zeroed());
+        let d = &self.device;
+        let ub = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("scenery materials"), contents: bytemuck::cast_slice(&mats), usage: wgpu::BufferUsages::UNIFORM });
+        let tb = layer_texture(d, &self.queue, "scenery base", size, &base, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let tn = layer_texture(d, &self.queue, "scenery normal", size, &nrm, wgpu::TextureFormat::Rgba8Unorm);
+        let bg = d.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("scenery"), layout: &self.layout, entries: &[buf_res(0, &ub, SC_MATS as u64 * 64), tex_res(1, &tb), tex_res(2, &tn)] });
+        Some(SceneryGpu(Renderer::mesh_lib_on(d, &meshes), bg))
+    }
 }
 
 impl Renderer {
@@ -4715,13 +4773,15 @@ impl Renderer {
     }
 
     fn mesh_lib<V: Pod>(&self, meshes: &[(Vec<V>, Vec<u32>)]) -> MeshLib {
+        Self::mesh_lib_on(&self.device, meshes)
+    }
+    fn mesh_lib_on<V: Pod>(d: &wgpu::Device, meshes: &[(Vec<V>, Vec<u32>)]) -> MeshLib {
         let (mut v, mut i, mut ranges) = (Vec::new(), Vec::new(), Vec::new());
         for (mv, mi) in meshes {
             ranges.push((i.len() as u32, mi.len() as u32, v.len() as i32));
             v.extend_from_slice(mv);
             i.extend_from_slice(mi);
         }
-        let d = &self.device;
         MeshLib {
             vbuf: d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("mesh lib verts"), contents: bytemuck::cast_slice(&v), usage: wgpu::BufferUsages::VERTEX }),
             ibuf: d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("mesh lib idx"), contents: bytemuck::cast_slice(&i), usage: wgpu::BufferUsages::INDEX }),
@@ -4746,7 +4806,7 @@ impl Renderer {
     /// library (in pack order, as `Pack::mesh_base` counts them), their
     /// materials and texture layers.
     pub fn set_scenery(&mut self, packs: &[crate::scenery::Pack]) {
-        if let Some((lib, bg)) = self.scenery_set(&packs.iter().collect::<Vec<_>>()) {
+        if let Some(SceneryGpu(lib, bg)) = self.scenery_maker().make(&packs.iter().collect::<Vec<_>>()) {
             (self.scenery_lib, self.bg_scenery) = (Some(lib), Some(bg));
         }
     }
@@ -4754,63 +4814,18 @@ impl Renderer {
     /// The people in the balloon baskets (balloons.rs): a pack of their own,
     /// drawn as the scenery is, with its own (larger) pictures.
     pub fn set_people(&mut self, pack: &crate::scenery::Pack) {
-        if let Some((lib, bg)) = self.scenery_set(&[pack]) {
+        if let Some(SceneryGpu(lib, bg)) = self.scenery_maker().make(&[pack]) {
             (self.people_lib, self.bg_people) = (Some(lib), Some(bg));
         }
     }
 
     /// The FlightGear scenery's models (fgscenery.rs), a pack of their own too.
-    pub fn set_fg(&mut self, pack: &crate::scenery::Pack) {
-        if let Some((lib, bg)) = self.scenery_set(&[pack]) {
-            (self.fg_lib, self.bg_fg) = (Some(lib), Some(bg));
-        }
+    pub fn set_fg(&mut self, set: Option<SceneryGpu>) {
+        (self.fg_lib, self.bg_fg) = set.map(|SceneryGpu(lib, bg)| (lib, bg)).unzip();
     }
 
-    fn scenery_set(&self, packs: &[&crate::scenery::Pack]) -> Option<(MeshLib, wgpu::BindGroup)> {
-        let mut meshes = Vec::new();
-        let mut mats: Vec<crate::scenery::SceneryMat> = Vec::new();
-        let size = packs.iter().map(|p| p.tex_size).max().unwrap_or(1).max(1);
-        let (mut base, mut nrm): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
-        for p in packs {
-            let (mat0, layer0) = (mats.len() as u32, base.len() as f32);
-            for (b, n) in &p.layers {
-                let fit = |px: &Vec<u8>| if p.tex_size == size { px.clone() } else { image::imageops::resize(&image::RgbaImage::from_raw(p.tex_size, p.tex_size, px.clone()).unwrap(), size, size, image::imageops::FilterType::Triangle).into_raw() };
-                base.push(fit(b));
-                // (none: a pack of flat pictures, which all share the one flat layer below)
-                if !n.is_empty() {
-                    nrm.push(fit(n));
-                }
-            }
-            mats.extend(p.mats.iter().map(|m| {
-                let mut m = *m;
-                if m.p[3] >= 0.0 {
-                    m.p[3] += layer0;
-                }
-                m
-            }));
-            for m in &p.meshes {
-                let verts = m.verts.iter().map(|v| crate::scenery::SceneryVertex { mat: v.mat + mat0, ..*v }).collect::<Vec<_>>();
-                meshes.push((verts, m.idx.clone()));
-            }
-        }
-        if meshes.is_empty() {
-            return None;
-        }
-        assert!(mats.len() <= SC_MATS, "scenery: {} materials, the shader holds {SC_MATS}", mats.len());
-        if base.is_empty() {
-            base.push(vec![255; (size * size * 4) as usize]);
-        }
-        if nrm.is_empty() {
-            // (the sampler holds a layer past the last to the last)
-            nrm.push([128u8, 128, 200, 0].repeat((size * size) as usize));
-        }
-        mats.resize(SC_MATS, crate::scenery::SceneryMat::zeroed());
-        let d = &self.device;
-        let ub = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("scenery materials"), contents: bytemuck::cast_slice(&mats), usage: wgpu::BufferUsages::UNIFORM });
-        let tb = layer_texture(d, &self.queue, "scenery base", size, &base, wgpu::TextureFormat::Rgba8UnormSrgb);
-        let tn = layer_texture(d, &self.queue, "scenery normal", size, &nrm, wgpu::TextureFormat::Rgba8Unorm);
-        let bg = d.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("scenery"), layout: &self.l_scenery, entries: &[buf_res(0, &ub, SC_MATS as u64 * 64), tex_res(1, &tb), tex_res(2, &tn)] });
-        Some((self.mesh_lib(&meshes), bg))
+    pub fn scenery_maker(&self) -> SceneryMaker {
+        SceneryMaker { device: self.device.clone(), queue: self.queue.clone(), layout: self.l_scenery.clone() }
     }
 
     /// The paint of the aircraft being flown (none: `None`): only its pictures are on the GPU.
