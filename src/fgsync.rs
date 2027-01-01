@@ -14,6 +14,7 @@ use crate::dns::Naptr;
 use crate::fetch::Fetcher;
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -95,8 +96,12 @@ fn choose(records: &[Naptr], pick: f64) -> Option<String> {
 
 /// The servers to try in turn.
 pub fn servers() -> Vec<String> {
+    servers_from(&crate::dns::naptr(DOMAIN))
+}
+
+fn servers_from(records: &[Naptr]) -> Vec<String> {
     let mut out = Vec::new();
-    match choose(&crate::dns::naptr(DOMAIN), fastrand()) {
+    match choose(records, fastrand()) {
         Some(s) => {
             log::info!("FlightGear scenery: {DOMAIN} names {s}");
             out.push(s);
@@ -225,6 +230,107 @@ pub fn sync(net: &Fetcher, servers: &[String], tile: Tile, go_on: &(dyn Fn() -> 
     Ok(bad == 0)
 }
 
+/// Where the shared models are kept in the disk cache.
+pub fn models(root: &Path) -> PathBuf {
+    root.join("fgscenery").join("Models")
+}
+
+/// The indexes of the shared models' folders read so far, by folder: each
+/// file's SHA-1, and the address of the folder it came from.
+#[derive(Default)]
+pub struct Shared {
+    index: HashMap<String, (String, HashMap<String, String>)>,
+    done: HashSet<String>,
+}
+
+impl Shared {
+    /// Bring these shared models (`Industrial/tank.xml`) up to date, each with
+    /// the mesh and the textures it names: their folders hold hundreds of
+    /// others, which stay on the server. `parts` says what a file names.
+    /// Returns whether anything new is there to be read, and whether all is.
+    pub fn sync(&mut self, net: &Fetcher, servers: &[String], files: &[String], go_on: &(dyn Fn() -> bool + Sync), parts: &(dyn Fn(&str, &[u8]) -> Vec<String> + Sync)) -> (bool, bool) {
+        let todo: Vec<&String> = files.iter().filter(|f| !self.done.contains(*f)).collect();
+        let mut whole = true;
+        for folder in todo.iter().filter_map(|f| Some(f.rsplit_once('/')?.0)).collect::<HashSet<_>>() {
+            if self.index.contains_key(folder) || !go_on() {
+                continue;
+            }
+            let found = servers.iter().find_map(|s| {
+                let base = format!("{s}/Models/{folder}");
+                let text = String::from_utf8_lossy(&net.get(&format!("{base}/.dirindex")).ok()?).into_owned();
+                text.starts_with("version:").then(|| (base, parse_index(&text).into_iter().map(|e| (e.name, e.sha1)).collect()))
+            });
+            match found {
+                Some(i) => _ = self.index.insert(folder.into(), i),
+                None => {
+                    log::warn!("FlightGear scenery: no index of Models/{folder}");
+                    whole = false;
+                }
+            }
+        }
+        let (next, bytes, index) = (AtomicUsize::new(0), AtomicUsize::new(0), &self.index);
+        // (two models may share a texture: the first to ask fetches it)
+        let taken: Mutex<HashSet<String>> = Mutex::default();
+        let (got, bad): (Mutex<Vec<String>>, Mutex<Vec<String>>) = Default::default();
+        let bring = |file: &str| -> Result<()> {
+            let (folder, name) = file.rsplit_once('/').ok_or_else(|| anyhow!("no folder"))?;
+            let (base, sums) = index.get(folder).ok_or_else(|| anyhow!("no index"))?;
+            let dir = models(&net.root).join(folder);
+            std::fs::create_dir_all(&dir)?;
+            let mut left = vec![name.to_string()];
+            while let Some(n) = left.pop() {
+                // (one the server lacks is missed when the model is read)
+                let Some(sum) = sums.get(&n) else { continue };
+                if !taken.lock().insert(format!("{folder}/{n}")) {
+                    continue;
+                }
+                let path = dir.join(&n);
+                let data = match std::fs::read(&path) {
+                    Ok(d) if sha1(&d) == *sum => d,
+                    _ => {
+                        let d = net.get(&format!("{base}/{}", escape(&n)))?;
+                        if sha1(&d) != *sum {
+                            return Err(anyhow!("{n}: damaged on the way"));
+                        }
+                        write(&path, &d)?;
+                        bytes.fetch_add(d.len(), Ordering::Relaxed);
+                        d
+                    }
+                };
+                left.extend(parts(&n, &data));
+            }
+            Ok(())
+        };
+        std::thread::scope(|s| {
+            for _ in 0..FETCHES {
+                s.spawn(|| {
+                    while let Some(f) = todo.get(next.fetch_add(1, Ordering::Relaxed)).filter(|_| go_on()) {
+                        match bring(f) {
+                            Ok(()) => got.lock().push(f.to_string()),
+                            Err(e) => bad.lock().push(format!("{f}: {e}")),
+                        }
+                    }
+                });
+            }
+        });
+        let (got, bad) = (got.into_inner(), bad.into_inner());
+        if let Some(b) = bad.first() {
+            log::warn!("FlightGear scenery: {} shared models did not come ({b})", bad.len());
+        }
+        whole &= got.len() == todo.len();
+        if !todo.is_empty() {
+            log::info!("FlightGear scenery: {} of {} shared models ready, {:.1} MB downloaded", got.len(), todo.len(), bytes.into_inner() as f64 / 1e6);
+        }
+        let news = !got.is_empty();
+        // (a file that failed may be a texture another model counted on: with
+        // any failure all are gone over again, which costs only reading)
+        if bad.is_empty() {
+            self.done.extend(got);
+        }
+        (news, whole)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,6 +361,24 @@ mod tests {
         assert_eq!(choose(&all, 0.9).as_deref(), Some("https://b.org"));
         assert_eq!(choose(&all[3..], 0.5), None);
         assert_eq!(choose(&[r(1, 1, "ws20", "!x!file:///c!")], 0.5), None);
+    }
+
+    /// Downloads: `cargo test the_reserve_serves -- --ignored`.
+    #[test]
+    #[ignore = "needs the network"]
+    fn the_reserve_serves_when_the_domain_does_not_answer() {
+        let servers = servers_from(&[]);
+        assert_eq!(servers, [RESERVE]);
+        let root = std::env::temp_dir().join(format!("fgsync-test-{}", std::process::id()));
+        let net = Fetcher::new(root.clone(), false);
+        let tile = Tile { lon: 1, lat: 41 };
+        assert!(sync(&net, &servers, tile, &|| true).unwrap());
+        assert!(std::fs::read_dir(folder(&root, tile)).unwrap().count() > 10);
+        let file = ["Industrial/HC-Tank.ac".to_string()];
+        assert_eq!(Shared::default().sync(&net, &servers, &file, &|| true, &|_, _| Vec::new()), (true, true));
+        assert!(models(&root).join(&file[0]).is_file());
+        // (this test's own folder, made above)
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

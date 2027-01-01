@@ -423,6 +423,13 @@ impl Game {
                         imp = Some(plane::Impact { pos: at, vel: self.plane.vel, water: false, ground_h: geo::pos_to_lla(at).2, building: None });
                     }
                 }
+                // Into one of FlightGear's models, the same way. (Not when taxiing:
+                // a stand of ours may lie under a terminal of theirs.)
+                if imp.is_none() && self.mode == Mode::Fly && !self.crashed && self.plane.vel.length() > 15.0
+                    && let Some(at) = fgscenery::set().and_then(|s| s.hit(self.plane.pos, self.plane.rot, self.plane.vel * h, &self.spec.hard, &self.world))
+                {
+                    imp = Some(plane::Impact { pos: at, vel: self.plane.vel, water: false, ground_h: geo::pos_to_lla(at).2, building: None });
+                }
                 if self.flight.is_some() {
                     let s = self.log_sample();
                     let events = self.flight.as_mut().map(|f| f.step(s, h)).unwrap_or_default();

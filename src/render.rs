@@ -29,7 +29,7 @@ const MAX_INST: usize = 16384;
 /// scenery instances drawn in a frame, and materials in all the packs together
 const MAX_SCENERY: usize = 8192;
 const MAX_PEOPLE: usize = 1024;
-const MAX_FG: usize = 1024;
+const MAX_FG: usize = 4096;
 const MAX_WIRES: usize = 32768;
 /// (64 bytes each: the 64 KiB every GPU lets a uniform buffer have)
 pub(crate) const SC_MATS: usize = 1024;

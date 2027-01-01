@@ -16,8 +16,10 @@
 //! to the true bearing 180 - H and its y axis to 90 - H.
 //!
 //! OpenStreetMap's building gives way where a model stands over it
-//! (`masked`). Not done: the shared models (`OBJECT_SHARED`), animations and
-//! lights, night textures, and collisions: one flies through these models.
+//! (`masked`), and the aircraft can fly into it (`Set::hit`). Of the shared
+//! models (`OBJECT_SHARED`) only tanks, airport buildings and equipment, and
+//! ships are taken (`shared`): the game has trees, cars, lamps and the like of
+//! its own. Not done: animations and lights, and night textures.
 
 use crate::fgmodel::{offsets, parse_ac, read_texture, srgb_to_linear, AC_TO_FG};
 use crate::render::{Inst, Renderer, SceneryGpu};
@@ -54,24 +56,71 @@ const CELL: f32 = 2.0;
 const MASK_H: f32 = 3.0;
 const MASK_SHARE: f32 = 0.4;
 
-/// One `OBJECT_STATIC` line.
+/// Shared models are small and many: each is drawn out to this many times its
+/// radius (and never beyond `REACH`).
+const SHARED_REACH: f64 = 400.0;
+/// The cells the faces are sorted into for collisions (m).
+const HIT_CELL: f32 = 16.0;
+
+/// One `OBJECT_STATIC` line, or an `OBJECT_SHARED` one we take.
 #[derive(Clone, Debug, PartialEq)]
 struct Line {
     file: String,
+    /// `file` is a path under `Models/`, not in the tile's own folder
+    shared: bool,
     lon: f64,
     lat: f64,
     elev: f64,
     heading: f64,
 }
 
+/// The path under `Models/` of a shared model that we draw: fuel and other
+/// tanks, airports' buildings and equipment, ships. Not what the game already
+/// puts there itself: lamps, runway lights, jetways, ramp vehicles.
+fn shared(path: &str) -> Option<&str> {
+    let p = path.strip_prefix("Models/")?;
+    if p.contains(['\\', ':']) || p.split('/').any(|s| s.is_empty() || s.starts_with('.')) {
+        return None;
+    }
+    let low = p.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| low.contains(w));
+    let ours = match low.split('/').next()? {
+        "industrial" => has(&["tank", "pressurevessel"]),
+        "airport" => !has(&["light", "lamp", "papi", "/jetway/", "/vehicle/", "/pushback/"]),
+        "maritime" => has(&["/civilian/", "/military/"]) && !has(&["lighthouse"]),
+        _ => false,
+    };
+    (ours && p.contains('/')).then_some(p)
+}
+
+/// The mesh that a model's XML names.
+fn mesh_of(doc: &roxmltree::Document) -> Option<String> {
+    Some(doc.root_element().children().find(|c| c.has_tag_name("path"))?.text()?.trim().to_string())
+}
+
+/// The files that a model's file names: an XML's mesh, a mesh's textures.
+fn parts(name: &str, data: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(data);
+    let low = name.to_ascii_lowercase();
+    if low.ends_with(".xml") {
+        roxmltree::Document::parse(&text).ok().and_then(|d| mesh_of(&d)).into_iter().collect()
+    } else if low.ends_with(".ac") {
+        text.lines().filter_map(|l| Some(l.trim().strip_prefix("texture ")?.trim().trim_matches('"').to_string())).collect()
+    } else {
+        Vec::new()
+    }
+}
+
 fn parse_stg(text: &str) -> Vec<Line> {
     let line = |l: &str| {
         let w: Vec<&str> = l.split_whitespace().collect();
-        if w.first() != Some(&"OBJECT_STATIC") {
-            return None;
-        }
+        let (file, shared) = match *w.first()? {
+            "OBJECT_STATIC" => (*w.get(1)?, false),
+            "OBJECT_SHARED" => (shared(w.get(1)?)?, true),
+            _ => return None,
+        };
         let n = |i: usize| w.get(i).and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite());
-        Some(Line { file: w.get(1)?.to_string(), lon: n(2)?, lat: n(3)?, elev: n(4)?, heading: n(5)? })
+        Some(Line { file: file.into(), shared, lon: n(2)?, lat: n(3)?, elev: n(4)?, heading: n(5)? })
     };
     text.lines().filter_map(line).collect()
 }
@@ -91,12 +140,28 @@ struct Placed {
     lat: f64,
     lon: f64,
     elev: f64,
+    /// where that is (at `elev`)
+    at: DVec3,
+    /// how far off it is drawn (m)
+    reach: f64,
     /// true bearings of the model's x and y axes (rad)
     ax: f64,
     ay: f64,
 }
 
 impl Placed {
+    /// The height it stands at (m): on our ground, if that was meant.
+    fn height(&self, world: &crate::world::World) -> f64 {
+        world.terrain_ground(self.lat.to_radians(), self.lon.to_radians()).map(|g| g.h).filter(|h| (h - self.elev).abs() < SNAP).unwrap_or(self.elev)
+    }
+
+    /// Its x, y and z axes in the world.
+    fn axes(&self) -> [DVec3; 3] {
+        let (e, n, u) = crate::geo::enu(self.at);
+        let along = |a: f64| e * a.sin() + n * a.cos();
+        [along(self.ax), along(self.ay), u]
+    }
+
     /// A place in the model's own x, y (m), taking the ground as flat around it.
     fn local(&self, lat: f64, lon: f64) -> [f32; 2] {
         let north = (lat - self.lat).to_radians() * crate::geo::R;
@@ -110,6 +175,8 @@ pub struct Set {
     placed: Vec<Placed>,
     /// per mesh: the cells it stands over
     cover: Vec<HashSet<(i32, i32)>>,
+    /// per mesh: the faces (by their first index) over each cell of `HIT_CELL`
+    faces: Vec<HashMap<(i32, i32), Vec<u32>>>,
 }
 
 /// Collects the models' materials and textures as they are read.
@@ -174,9 +241,9 @@ impl Builder {
         let (ac_path, xf) = if file.to_ascii_lowercase().ends_with(".xml") {
             let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
             let doc = roxmltree::Document::parse(&text).map_err(|e| e.to_string())?;
-            let kid = |k: &str| doc.root_element().children().find(|c| c.has_tag_name(k));
-            let ac = kid("path").and_then(|n| n.text()).ok_or("names no mesh")?;
-            (within(dir, ac).ok_or_else(|| format!("{} is not in the folder", ac.trim()))?, offsets(kid("offsets")))
+            let ac = mesh_of(&doc).ok_or("names no mesh")?;
+            let off = doc.root_element().children().find(|c| c.has_tag_name("offsets"));
+            (within(dir, &ac).ok_or_else(|| format!("{ac} is not in the folder"))?, offsets(off))
         } else {
             (path, Mat4::IDENTITY)
         };
@@ -277,17 +344,68 @@ fn cover(m: &PackMesh) -> HashSet<(i32, i32)> {
     out
 }
 
-/// Read the folders' models, the ones nearest `near` (lat, lon in degrees)
-/// first: they get the texture layers if there are too few for all.
-fn load(dirs: &[PathBuf], near: (f64, f64)) -> Result<Set, String> {
+/// The faces over each cell, but for those down on the ground (aprons, kerbs).
+fn faces(m: &PackMesh) -> HashMap<(i32, i32), Vec<u32>> {
+    let mut out: HashMap<_, Vec<u32>> = HashMap::new();
+    for (k, t) in m.idx.chunks_exact(3).enumerate() {
+        let [a, b, c] = [0, 1, 2].map(|k| Vec3::from(m.verts[t[k] as usize].pos));
+        let (lo, hi) = (a.min(b).min(c), a.max(b).max(c));
+        if hi.z < MASK_H || (hi - lo).truncate().max_element() > 2_000.0 {
+            continue;
+        }
+        for y in hit_cell(lo.y)..=hit_cell(hi.y) {
+            for x in hit_cell(lo.x)..=hit_cell(hi.x) {
+                out.entry((x, y)).or_default().push(k as u32 * 3);
+            }
+        }
+    }
+    out
+}
+
+fn hit_cell(v: f32) -> i32 {
+    (v / HIT_CELL).floor() as i32
+}
+
+/// Where along a to b (0..1) a line goes through a triangle (Moller, Trumbore).
+fn through(a: Vec3, b: Vec3, t: [Vec3; 3]) -> Option<f32> {
+    let (d, e1, e2) = (b - a, t[1] - t[0], t[2] - t[0]);
+    let p = d.cross(e2);
+    let det = e1.dot(p);
+    if det.abs() < 1e-9 {
+        return None;
+    }
+    let s = a - t[0];
+    let u = s.dot(p) / det;
+    let q = s.cross(e1);
+    let (v, k) = (d.dot(q) / det, e2.dot(q) / det);
+    (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && (0.0..=1.0).contains(&k)).then_some(k)
+}
+
+/// The lists of objects in a tile's folder.
+fn lists(dir: &Path) -> Vec<Line> {
+    // (a tile of open sea has no folder)
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut stgs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("stg"))).collect();
+    stgs.sort();
+    stgs.iter().filter_map(|p| std::fs::read(p).ok()).flat_map(|b| parse_stg(&String::from_utf8_lossy(&b))).collect()
+}
+
+/// Read the folders' models, the landmarks before the shared ones (`models`
+/// is their folder), and the ones nearest `near` (lat, lon in degrees) first:
+/// they get the texture layers if there are too few for all.
+fn load(dirs: &[PathBuf], models: &Path, near: (f64, f64)) -> Result<Set, String> {
     let t0 = std::time::Instant::now();
-    let mut lines: Vec<(&Path, Line)> = Vec::new();
+    let mut lines: Vec<(PathBuf, Line)> = Vec::new();
     for dir in dirs {
-        // (a tile of open sea has no folder)
-        let Ok(rd) = std::fs::read_dir(dir) else { continue };
-        let mut stgs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("stg"))).collect();
-        stgs.sort();
-        for l in stgs.iter().filter_map(|p| std::fs::read(p).ok()).flat_map(|b| parse_stg(&String::from_utf8_lossy(&b))) {
+        for mut l in lists(dir) {
+            let dir = match l.file.rsplit_once('/').filter(|_| l.shared) {
+                Some((folder, name)) => {
+                    let d = models.join(folder);
+                    l.file = name.to_string();
+                    d
+                }
+                None => dir.clone(),
+            };
             // (the same model listed twice on the same spot would flicker)
             if !lines.iter().any(|(_, k)| k.file == l.file && (k.lat - l.lat).abs() < 1e-5 && (k.lon - l.lon).abs() < 1e-5) {
                 lines.push((dir, l));
@@ -295,10 +413,10 @@ fn load(dirs: &[PathBuf], near: (f64, f64)) -> Result<Set, String> {
         }
     }
     let off = |l: &Line| (l.lat - near.0).hypot((l.lon - near.1) * near.0.to_radians().cos());
-    lines.sort_by(|a, b| off(&a.1).total_cmp(&off(&b.1)));
+    lines.sort_by(|a, b| a.1.shared.cmp(&b.1.shared).then(off(&a.1).total_cmp(&off(&b.1))));
     let mut b = Builder::default();
     let mut ids: HashMap<PathBuf, Option<u32>> = HashMap::new();
-    let (mut meshes, mut placed) = (Vec::new(), Vec::new());
+    let (mut meshes, mut placed) = (Vec::<PackMesh>::new(), Vec::new());
     for (dir, l) in &lines {
         let id = *ids.entry(dir.join(&l.file)).or_insert_with(|| match b.model(dir, &l.file) {
             Ok(m) => {
@@ -311,7 +429,9 @@ fn load(dirs: &[PathBuf], near: (f64, f64)) -> Result<Set, String> {
             }
         });
         if let Some(mesh) = id {
-            placed.push(Placed { file: dir.join(&l.file), mesh, lat: l.lat, lon: l.lon, elev: l.elev, ax: (180.0 - l.heading).to_radians(), ay: (90.0 - l.heading).to_radians() });
+            let at = crate::geo::lla_to_pos(l.lat.to_radians(), l.lon.to_radians(), l.elev);
+            let reach = if l.shared { (meshes[mesh as usize].radius as f64 * SHARED_REACH).min(REACH) } else { REACH };
+            placed.push(Placed { at, reach, file: dir.join(&l.file), mesh, lat: l.lat, lon: l.lon, elev: l.elev, ax: (180.0 - l.heading).to_radians(), ay: (90.0 - l.heading).to_radians() });
         }
     }
     for w in &b.warn {
@@ -323,8 +443,9 @@ fn load(dirs: &[PathBuf], near: (f64, f64)) -> Result<Set, String> {
     let tris: usize = meshes.iter().map(|m| m.idx.len() / 3).sum();
     log::info!("FlightGear scenery: {} objects of {} models, {tris} triangles, {} textures, {} materials, read in {:.0} ms", placed.len(), meshes.len(), b.layers.len(), b.mats.len(), t0.elapsed().as_secs_f64() * 1000.0);
     let cover = meshes.iter().map(cover).collect();
+    let faces = meshes.iter().map(faces).collect();
     let pack = Pack { icao: "fg", lat: 0.0, lon: 0.0, elev: 0.0, flags: 0, tex_size: TEX, layers: b.layers, mats: b.mats, meshes, insts: Vec::new(), floods: Vec::new(), masks: Vec::new(), ground: Vec::new(), mesh_base: 0 };
-    Ok(Set { pack, placed, cover })
+    Ok(Set { pack, placed, cover, faces })
 }
 
 /// The models standing in the world now (the renderer holds the same set).
@@ -429,8 +550,7 @@ impl Stream {
 fn differences(a: Option<&Set>, b: Option<&Set>) -> Vec<(DVec3, f64)> {
     let spots = |s: Option<&Set>| -> HashMap<(PathBuf, u64, u64), (DVec3, f64)> {
         s.iter().flat_map(|s| s.placed.iter().map(|p| {
-            let at = crate::geo::lla_to_pos(p.lat.to_radians(), p.lon.to_radians(), p.elev);
-            ((p.file.clone(), p.lat.to_bits(), p.lon.to_bits()), (at, s.pack.meshes[p.mesh as usize].radius as f64))
+            ((p.file.clone(), p.lat.to_bits(), p.lon.to_bits()), (p.at, s.pack.meshes[p.mesh as usize].radius as f64))
         })).collect()
     };
     let (a, b) = (spots(a), spots(b));
@@ -442,6 +562,7 @@ fn work(want: &(Mutex<Want>, Condvar), net: &crate::fetch::Fetcher, tx: &crossbe
     let mut done = 0;
     let mut synced: HashSet<Tile> = HashSet::new();
     let mut servers: Vec<String> = Vec::new();
+    let mut common = fgsync::Shared::default();
     // the tiles whose files did not all come
     let mut retry = false;
     loop {
@@ -460,8 +581,8 @@ fn work(want: &(Mutex<Want>, Condvar), net: &crate::fetch::Fetcher, tx: &crossbe
         done = n;
         retry = false;
         let current = || want.0.lock().n == n;
-        let make = |dirs: &[PathBuf]| -> Made {
-            let mut s = load(dirs, near).map_err(|e| log::info!("FlightGear scenery: {e}")).ok()?;
+        let make = |dirs: &[PathBuf], models: &Path| -> Made {
+            let mut s = load(dirs, models, near).map_err(|e| log::info!("FlightGear scenery: {e}")).ok()?;
             let g = gpu(&s)?;
             // (on the GPU now: hundreds of MB not to hold twice)
             s.pack.layers = Vec::new();
@@ -474,7 +595,7 @@ fn work(want: &(Mutex<Want>, Condvar), net: &crate::fetch::Fetcher, tx: &crossbe
             continue;
         }
         if let Some(dir) = DIR.get() {
-            if tx.send((n, make(std::slice::from_ref(dir)))).is_err() {
+            if tx.send((n, make(std::slice::from_ref(dir), &dir.join("Models")))).is_err() {
                 return;
             }
             continue;
@@ -501,12 +622,20 @@ fn work(want: &(Mutex<Want>, Condvar), net: &crate::fetch::Fetcher, tx: &crossbe
                 }
             }
         }
+        let dirs: Vec<PathBuf> = tiles.iter().map(|t| fgsync::folder(&net.root, *t)).collect();
+        if !net.offline && current() {
+            let mut files: Vec<String> = dirs.iter().flat_map(|d| lists(d)).filter(|l| l.shared).map(|l| l.file).collect();
+            files.sort();
+            files.dedup();
+            let (new, whole) = common.sync(net, &servers, &files, &current, &parts);
+            news |= new;
+            retry |= !whole;
+        }
         retry &= !net.offline;
         if !news || !current() {
             continue;
         }
-        let dirs: Vec<PathBuf> = tiles.iter().map(|t| fgsync::folder(&net.root, *t)).collect();
-        if tx.send((n, make(&dirs))).is_err() {
+        if tx.send((n, make(&dirs, &fgsync::models(&net.root)))).is_err() {
             return;
         }
     }
@@ -520,6 +649,10 @@ impl Set {
         let mid = ((lo.0 + hi.0) * 0.5, (lo.1 + hi.1) * 0.5);
         let half = (hi.0 - lo.0).max(hi.1 - lo.1).to_radians() * crate::geo::R;
         let near: Vec<&Placed> = self.placed.iter().filter(|p| {
+            // (thousands of them: most are ruled out by latitude alone)
+            if (mid.0 - p.lat).abs().to_radians() * crate::geo::R > self.pack.meshes[p.mesh as usize].radius as f64 + half {
+                return false;
+            }
             let [x, y] = p.local(mid.0, mid.1);
             (x.hypot(y) as f64) < self.pack.meshes[p.mesh as usize].radius as f64 + half
         }).collect();
@@ -545,26 +678,60 @@ impl Set {
     pub fn masked(&self, ring: &[(f64, f64)]) -> bool {
         self.covered(ring) > MASK_SHARE
     }
+
+    /// Where any of these lines goes through a model. `height`: what a model
+    /// stands at (`Placed::height` in the game).
+    fn hit_at(&self, lines: &[(DVec3, DVec3)], height: impl Fn(&Placed) -> f64) -> Option<(DVec3, &str)> {
+        let c = lines.first()?.0;
+        let size = lines.iter().map(|l| (l.0 - c).length().max((l.1 - c).length())).fold(0.0, f64::max);
+        for p in &self.placed {
+            let m = &self.pack.meshes[p.mesh as usize];
+            if (p.at - c).length() > m.radius as f64 + size + SNAP {
+                continue;
+            }
+            let ax = p.axes();
+            let foot = p.at + ax[2] * (height(p) - p.elev);
+            let local = |q: DVec3| Vec3::from(ax.map(|a| (q - foot).dot(a) as f32));
+            for &(from, to) in lines {
+                let (a, b) = (local(from), local(to));
+                let (lo, hi) = (a.min(b), a.max(b));
+                for y in hit_cell(lo.y)..=hit_cell(hi.y) {
+                    for x in hit_cell(lo.x)..=hit_cell(hi.x) {
+                        for &f in self.faces[p.mesh as usize].get(&(x, y)).into_iter().flatten() {
+                            let t = [0, 1, 2].map(|k| Vec3::from(m.verts[m.idx[f as usize + k] as usize].pos));
+                            if let Some(k) = through(a, b, t) {
+                                return Some((from + (to - from) * k as f64, &m.name));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Where an aircraft at `pos` has flown into a model: along its fuselage,
+    /// its wing or its fin, or on the way its ends took since the last step
+    /// (`moved`). `hard`: its ends in the body frame (`Spec::hard`).
+    pub fn hit(&self, pos: DVec3, rot: glam::DQuat, moved: DVec3, hard: &[DVec3; 7], world: &crate::world::World) -> Option<DVec3> {
+        let [nose, left, right, tail, fin, belly, _] = hard.map(|p| pos + rot * p);
+        let (p, name) = self.hit_at(&[(pos - moved, pos), (nose, tail), (left, pos), (pos, right), (tail, fin), (nose - moved, nose), (left - moved, left), (right - moved, right), (fin - moved, fin), (belly - moved, belly)], |p| p.height(world))?;
+        log::info!("flew into FlightGear's {name}");
+        Some(p)
+    }
 }
 
 /// The models in view, for `Frame::fg`.
 pub fn instances(cam: DVec3, world: &crate::world::World, out: &mut Vec<(u32, Inst)>) {
     let Some(s) = set() else { return };
     for (k, p) in s.placed.iter().enumerate() {
-        let (lat, lon) = (p.lat.to_radians(), p.lon.to_radians());
         let r = s.pack.meshes[p.mesh as usize].radius as f64;
-        if (crate::geo::lla_to_pos(lat, lon, p.elev) - cam).length() > REACH + r {
+        if (p.at - cam).length() > p.reach + r || !world.in_view(p.at - cam, r + SNAP) {
             continue;
         }
-        let h = world.terrain_ground(lat, lon).map(|g| g.h).filter(|h| (h - p.elev).abs() < SNAP).unwrap_or(p.elev);
-        let pos = crate::geo::lla_to_pos(lat, lon, h);
-        let o = pos - cam;
-        if !world.in_view(o, r) {
-            continue;
-        }
-        let (e, n, u) = crate::geo::enu(pos);
-        let along = |a: f64| (e * a.sin() + n * a.cos()).as_vec3();
-        let (x, y, z, o) = (along(p.ax), along(p.ay), u.as_vec3(), o.as_vec3());
+        let ax = p.axes();
+        let o = (p.at + ax[2] * (p.height(world) - p.elev) - cam).as_vec3();
+        let [x, y, z] = ax.map(|a| a.as_vec3());
         let rnd = ((k as u32).wrapping_mul(2_654_435_761) >> 8) as f32 / 16_777_216.0;
         out.push((p.mesh, Inst { m: [[x.x, y.x, z.x, o.x], [x.y, y.y, z.y, o.y], [x.z, y.z, z.z, o.z]], tint: [1.0, 1.0, 1.0, 0.0], ext: [0.0, rnd, 0.0, 1.0] }));
     }
@@ -576,8 +743,25 @@ mod tests {
 
     #[test]
     fn stg_lines() {
-        let l = parse_stg("# x\r\nOBJECT_STATIC a.xml 2.17 41.40 45.81 40\r\nOBJECT_SHARED Models/b.ac 1 2 3 4\nOBJECT_STATIC bad.ac 1 2\n");
-        assert_eq!(l, vec![Line { file: "a.xml".into(), lon: 2.17, lat: 41.40, elev: 45.81, heading: 40.0 }]);
+        let l = parse_stg("# x\r\nOBJECT_STATIC a.xml 2.17 41.40 45.81 40\r\nOBJECT_SHARED Models/b.ac 1 2 3 4\nOBJECT_SHARED Models/Industrial/Tank.ac 1 2 3 4\nOBJECT_STATIC bad.ac 1 2\n");
+        assert_eq!(l, vec![Line { file: "a.xml".into(), shared: false, lon: 2.17, lat: 41.40, elev: 45.81, heading: 40.0 }, Line { file: "Industrial/Tank.ac".into(), shared: true, lon: 1.0, lat: 2.0, elev: 3.0, heading: 4.0 }]);
+    }
+
+    #[test]
+    fn only_tanks_airports_and_ships_are_shared() {
+        for yes in ["Industrial/KOFF_Tank_10M.xml", "Industrial/GenericPressureVessel20m.xml", "Airport/silo_tank_10m.ac", "Airport/hangar3.ac", "Maritime/Civilian/SuperTanker.xml"] {
+            assert_eq!(shared(&format!("Models/{yes}")), Some(yes));
+        }
+        for no in ["Models/Trees/tilleul.ac", "Models/Industrial/Industrial10x20.ac", "Models/Airport/Jetway/jetway-movable.xml", "Models/Airport/Vehicle/tank1.xml", "Models/Airport/KSFO_light.xml", "Models/Airport/PAPI2.ac", "Models/Maritime/Misc/Buoy-Safe-Water.ac", "Models/Maritime/Civilian/Lighthouse.xml", "Models/Airport/../../x.ac", "Models/Airport/C:x.ac", "Airport/hangar3.ac"] {
+            assert_eq!(shared(no), None, "{no}");
+        }
+    }
+
+    #[test]
+    fn a_model_names_its_parts() {
+        assert_eq!(parts("a.xml", b"<PropertyList><path> a.ac </path></PropertyList>"), ["a.ac"]);
+        assert_eq!(parts("a.AC", b"AC3Db\r\ntexture \"b c.png\"\r\ntexrep 1 1\r\n"), ["b c.png"]);
+        assert!(parts("a.png", b"texture \"b.png\"").is_empty());
     }
 
     #[test]
@@ -591,9 +775,23 @@ mod tests {
         // 40 m along x, 10 m along y, 20 m up
         let v = |x: f32, y: f32| SceneryVertex { pos: [x, y, 20.0], nrm: [0, 0, 127, 127], tan: [0; 4], uv: [0.0; 2], mat: 0 };
         let m = PackMesh { name: "slab".into(), radius: 30.0, verts: vec![v(-20.0, -5.0), v(20.0, -5.0), v(20.0, 5.0), v(-20.0, 5.0)], idx: vec![0, 1, 2, 0, 2, 3] };
-        let cover = vec![cover(&m)];
+        let (cover, faces) = (vec![cover(&m)], vec![faces(&m)]);
         let pack = Pack { icao: "fg", lat: 0.0, lon: 0.0, elev: 0.0, flags: 0, tex_size: TEX, layers: vec![], mats: vec![], meshes: vec![m], insts: vec![], floods: vec![], masks: vec![], ground: vec![], mesh_base: 0 };
-        Set { pack, placed: vec![Placed { file: PathBuf::new(), mesh: 0, lat: 41.4, lon: 2.17, elev: 0.0, ax: (180.0 - heading).to_radians(), ay: (90.0 - heading).to_radians() }], cover }
+        Set { pack, placed: vec![Placed { at: crate::geo::lla_to_pos(41.4f64.to_radians(), 2.17f64.to_radians(), 0.0), reach: REACH, file: PathBuf::new(), mesh: 0, lat: 41.4, lon: 2.17, elev: 0.0, ax: (180.0 - heading).to_radians(), ay: (90.0 - heading).to_radians() }], cover, faces }
+    }
+
+    #[test]
+    fn a_line_through_a_model_hits_it() {
+        // (the slab lies 20 m up; heading 90: 40 m east and west, 10 m north and south)
+        let s = slab(90.0);
+        let (e, n, u) = crate::geo::enu(s.placed[0].at);
+        let at = |x: f64, y: f64, z: f64| s.placed[0].at + e * x + n * y + u * z;
+        let hit = |a, b, h: f64| s.hit_at(&[(a, b)], |_| h).map(|p| p.0);
+        let p = hit(at(18.0, 0.0, 25.0), at(18.0, 0.0, 15.0), 0.0).expect("down through it");
+        assert!((p - at(18.0, 0.0, 20.0)).length() < 0.01);
+        assert!(hit(at(0.0, 18.0, 25.0), at(0.0, 18.0, 15.0), 0.0).is_none(), "beside it");
+        assert!(hit(at(0.0, 0.0, 30.0), at(0.0, 0.0, 21.0), 0.0).is_none(), "over it");
+        assert!(hit(at(0.0, 0.0, 30.0), at(0.0, 0.0, 21.0), 5.0).is_some(), "it stands 5 m higher");
     }
 
     #[test]
